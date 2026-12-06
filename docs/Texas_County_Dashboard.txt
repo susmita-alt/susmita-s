@@ -1,0 +1,505 @@
+---
+title: "Texas County Dashboard"
+format:
+  dashboard:
+    orientation: rows
+server: shiny
+---
+
+```{r}
+#| label: setup
+#| context: setup
+#| include: false
+
+library(dplyr)
+library(tidyr)
+library(plotly)
+library(sf)
+library(leaflet)
+library(shiny)
+library(bslib)
+library(htmltools)
+
+# --------------------------------------------------
+# 1. LOAD POPULATION DATA
+# --------------------------------------------------
+
+population <- read.csv(
+  "county_population_history.csv",
+  colClasses = c(GEOID = "character")
+)
+
+required <- c("GEOID", "County", "Year", "Total_Population")
+
+if (!all(required %in% names(population))) {
+  stop("Required columns are missing from the CSV.")
+}
+
+population <- population |>
+  mutate(
+    GEOID = sprintf("%05s", as.character(GEOID)),  # keep leading zeros
+    County = as.character(County),
+    Year = as.integer(Year),
+    Total_Population = as.numeric(Total_Population)
+  ) |>
+  filter(
+    !is.na(GEOID),
+    !is.na(County),
+    !is.na(Year),
+    !is.na(Total_Population)
+  )
+
+if (any(duplicated(population[c("GEOID", "Year")]))) {
+  stop("Duplicate county-year records found.")
+}
+
+if (!all(c(2022, 2023, 2024) %in% population$Year)) {
+  stop("The data must contain 2022, 2023, and 2024.")
+}
+
+county_list <- sort(unique(population$County))
+
+# --------------------------------------------------
+# 2. PREPARE SCATTERPLOT DATA
+# --------------------------------------------------
+
+population_wide <- population |>
+  filter(Year %in% c(2022, 2024)) |>
+  select(GEOID, County, Year, Total_Population) |>
+  pivot_wider(
+    names_from = Year,
+    values_from = Total_Population,
+    names_prefix = "pop_"
+  ) |>
+  drop_na(pop_2022, pop_2024)
+
+# --------------------------------------------------
+# 3. TEXAS COUNTY BOUNDARIES (downloaded once, then cached)
+# --------------------------------------------------
+
+boundary_dir <- "tl_2024_us_county"
+shape_file <- file.path(boundary_dir, "tl_2024_us_county.shp")
+
+if (!file.exists(shape_file)) {
+
+  county_url <- paste0(
+    "https://www2.census.gov/geo/tiger/",
+    "TIGER2024/COUNTY/tl_2024_us_county.zip"
+  )
+
+  boundary_zip <- tempfile(fileext = ".zip")
+  dir.create(boundary_dir, showWarnings = FALSE)
+
+  options(timeout = 300)
+
+  download.file(
+    county_url,
+    destfile = boundary_zip,
+    mode = "wb",
+    quiet = TRUE
+  )
+
+  if (!file.exists(boundary_zip) ||
+      file.info(boundary_zip)$size == 0) {
+    stop("County boundary download failed.")
+  }
+
+  unzip(boundary_zip, exdir = boundary_dir)
+}
+
+if (!file.exists(shape_file)) {
+  stop("County shapefile was not found.")
+}
+
+counties <- st_read(shape_file, quiet = TRUE) |>
+  filter(STATEFP == "48") |>
+  mutate(GEOID = as.character(GEOID)) |>
+  select(GEOID, NAME) |>
+  st_transform(4326)
+
+# --------------------------------------------------
+# 4. CHECK FOR UNMATCHED COUNTIES
+# --------------------------------------------------
+
+unmatched_counties <- counties |>
+  st_drop_geometry() |>
+  anti_join(population |> distinct(GEOID), by = "GEOID")
+
+if (nrow(unmatched_counties) > 0) {
+  warning(
+    nrow(unmatched_counties),
+    " counties did not match the population data."
+  )
+}
+```
+
+# Population Trends
+
+## Row
+
+### Chart 1: County Population Change, 2022–2024
+
+```{r}
+selectInput(
+  "trend_county",
+  "Select a Texas County:",
+  choices = county_list,
+  selected = county_list[1],
+  width = "100%"
+)
+
+plotlyOutput("trend_plot", height = "420px")
+```
+
+### Chart 2: Top 10 Counties by Population in 2024
+
+```{r}
+plotlyOutput("top_counties_plot", height = "480px")
+```
+
+## Row
+
+### Chart 3: County Population in 2022 versus 2024
+
+```{r}
+plotlyOutput("population_scatter", height = "450px")
+```
+
+# Texas County Map
+
+## Row
+
+### Map Filters {width=25%}
+
+```{r}
+selectInput(
+  "map_year",
+  "Select Population Year:",
+  choices = c("2022", "2023", "2024"),
+  selected = "2024"
+)
+
+selectInput(
+  "map_classification",
+  "Select Map Classification:",
+  choices = c("Quantile", "Continuous"),
+  selected = "Quantile"
+)
+```
+
+### Interactive Texas County Population Map
+
+```{r}
+leafletOutput("county_map", height = "650px")
+```
+
+## Row
+
+### Counties With Data
+
+```{r}
+value_box(
+  title = "Counties With Data",
+  value = textOutput("county_count", inline = TRUE)
+)
+```
+
+### Median County Population
+
+```{r}
+value_box(
+  title = "Median County Population",
+  value = textOutput("median_population", inline = TRUE)
+)
+```
+
+### Top 10 Counties for Selected Year
+
+```{r}
+plotlyOutput("map_top_counties", height = "450px")
+```
+
+```{r}
+#| label: server
+#| context: server
+
+# --------------------------------------------------
+# 5. REACTIVE DATA FOR THE MAP
+# --------------------------------------------------
+# Filter population first, then join to the boundaries, so counties
+# missing in the selected year still appear (gray, "No data").
+
+filtered_counties <- reactive({
+
+  req(input$map_year)
+
+  pop_year <- population |>
+    filter(Year == as.integer(input$map_year)) |>
+    select(GEOID, County, Total_Population)
+
+  counties |>
+    left_join(pop_year, by = "GEOID") |>
+    mutate(County = coalesce(County, NAME))
+})
+
+# --------------------------------------------------
+# 6. CHART 1: COUNTY POPULATION TREND
+# --------------------------------------------------
+
+output$trend_plot <- renderPlotly({
+
+  req(input$trend_county)
+
+  trend_data <- population |>
+    filter(County == input$trend_county) |>
+    arrange(Year)
+
+  plot_ly(
+    data = trend_data,
+    x = ~Year,
+    y = ~Total_Population,
+    type = "scatter",
+    mode = "lines+markers",
+    line = list(color = "#26828E", width = 3),
+    marker = list(size = 9, color = "#26828E"),
+    text = ~County,
+    hovertemplate = paste(
+      "County: %{text}",
+      "<br>Year: %{x}",
+      "<br>Population: %{y:,}",
+      "<extra></extra>"
+    )
+  ) |>
+    layout(
+      title = paste("Population Trend:", input$trend_county),
+      xaxis = list(title = "Year", dtick = 1),
+      yaxis = list(title = "Total Population", tickformat = ",")
+    )
+})
+
+# --------------------------------------------------
+# 7. CHART 2: TOP 10 COUNTIES IN 2024
+# --------------------------------------------------
+
+output$top_counties_plot <- renderPlotly({
+
+  top10 <- population |>
+    filter(Year == 2024) |>
+    slice_max(Total_Population, n = 10, with_ties = FALSE)
+
+  plot_ly(
+    data = top10,
+    x = ~Total_Population,
+    y = ~County,
+    type = "bar",
+    orientation = "h",
+    marker = list(color = "#26828E"),
+    hovertemplate = paste(
+      "County: %{y}",
+      "<br>Population: %{x:,}",
+      "<extra></extra>"
+    )
+  ) |>
+    layout(
+      title = "Top 10 Texas Counties by Population (2024)",
+      xaxis = list(title = "Total Population", tickformat = ","),
+      yaxis = list(title = "", categoryorder = "total ascending"),
+      margin = list(l = 120)
+    )
+})
+
+# --------------------------------------------------
+# 8. CHART 3: POPULATION RELATIONSHIP
+# --------------------------------------------------
+
+output$population_scatter <- renderPlotly({
+
+  plot_ly(
+    data = population_wide,
+    x = ~pop_2022,
+    y = ~pop_2024,
+    type = "scatter",
+    mode = "markers",
+    marker = list(size = 9, color = "#26828E", opacity = 0.7),
+    text = ~County,
+    hovertemplate = paste(
+      "County: %{text}",
+      "<br>2022 Population: %{x:,}",
+      "<br>2024 Population: %{y:,}",
+      "<extra></extra>"
+    )
+  ) |>
+    layout(
+      title = "Texas County Population: 2022 vs. 2024",
+      xaxis = list(title = "2022 Population", tickformat = ","),
+      yaxis = list(title = "2024 Population", tickformat = ","),
+      hovermode = "closest"
+    )
+})
+
+# --------------------------------------------------
+# 9. VALUE BOX: COUNTIES WITH DATA
+# --------------------------------------------------
+
+output$county_count <- renderText({
+
+  map_data <- filtered_counties()
+
+  format(
+    sum(!is.na(map_data$Total_Population)),
+    big.mark = ","
+  )
+})
+
+# --------------------------------------------------
+# 10. VALUE BOX: MEDIAN POPULATION
+# --------------------------------------------------
+
+output$median_population <- renderText({
+
+  map_data <- filtered_counties()
+
+  format(
+    round(median(map_data$Total_Population, na.rm = TRUE)),
+    big.mark = ",",
+    scientific = FALSE
+  )
+})
+
+# --------------------------------------------------
+# 11. INITIAL LEAFLET MAP
+# --------------------------------------------------
+
+output$county_map <- renderLeaflet({
+
+  leaflet() |>
+    addProviderTiles(providers$OpenStreetMap.Mapnik) |>
+    setView(lng = -99.5, lat = 31.0, zoom = 6)
+})
+
+# --------------------------------------------------
+# 12. UPDATE COUNTY MAP
+# --------------------------------------------------
+
+observe({
+
+  map_data <- filtered_counties()
+  req(nrow(map_data) > 0)
+  req(input$map_classification)
+
+  population_values <- map_data$Total_Population
+  valid_values <- population_values[!is.na(population_values)]
+  req(length(valid_values) > 0)
+
+  # Quantile breaks (de-duplicated so colorBin never fails on ties)
+  breaks <- unique(
+    quantile(
+      valid_values,
+      probs = seq(0, 1, length.out = 6),
+      names = FALSE
+    )
+  )
+
+  use_quantile <- input$map_classification == "Quantile" &&
+    length(breaks) >= 3
+
+  if (use_quantile) {
+
+    palette_function <- colorBin(
+      palette = "YlOrRd",
+      domain = valid_values,
+      bins = breaks,
+      na.color = "#BDBDBD"
+    )
+
+    legend_title <- paste("Population", input$map_year, "- Quantiles")
+
+  } else {
+
+    palette_function <- colorNumeric(
+      palette = "YlOrRd",
+      domain = valid_values,
+      na.color = "#BDBDBD"
+    )
+
+    legend_title <- paste("Population", input$map_year)
+  }
+
+  county_labels <- paste0(
+    map_data$County,
+    "<br>Population: ",
+    ifelse(
+      is.na(population_values),
+      "No data",
+      format(
+        population_values,
+        big.mark = ",",
+        scientific = FALSE,
+        trim = TRUE
+      )
+    )
+  )
+
+  leafletProxy("county_map", data = map_data) |>
+    clearShapes() |>
+    clearControls() |>
+    addPolygons(
+      fillColor = ~palette_function(Total_Population),
+      fillOpacity = 0.75,
+      color = "#555555",
+      weight = 0.7,
+      opacity = 1,
+      label = lapply(county_labels, htmltools::HTML),
+      popup = county_labels,
+      highlightOptions = highlightOptions(
+        weight = 2,
+        color = "#222222",
+        fillOpacity = 0.9,
+        bringToFront = TRUE
+      )
+    ) |>
+    addLegend(
+      position = "bottomright",
+      pal = palette_function,
+      values = valid_values,
+      title = legend_title,
+      opacity = 0.8,
+      labFormat = labelFormat(big.mark = ","),
+      na.label = "No data"
+    )
+})
+
+# --------------------------------------------------
+# 13. COMPANION CHART: TOP 10 COUNTIES
+# --------------------------------------------------
+
+output$map_top_counties <- renderPlotly({
+
+  top10 <- filtered_counties() |>
+    st_drop_geometry() |>
+    filter(!is.na(Total_Population)) |>
+    slice_max(Total_Population, n = 10, with_ties = FALSE)
+
+  req(nrow(top10) > 0)
+
+  plot_ly(
+    data = top10,
+    x = ~Total_Population,
+    y = ~County,
+    type = "bar",
+    orientation = "h",
+    marker = list(color = "#26828E"),
+    hovertemplate = paste(
+      "County: %{y}",
+      "<br>Population: %{x:,}",
+      "<extra></extra>"
+    )
+  ) |>
+    layout(
+      title = paste("Top 10 Counties by Population -", input$map_year),
+      xaxis = list(title = "Total Population", tickformat = ","),
+      yaxis = list(title = "", categoryorder = "total ascending"),
+      margin = list(l = 120)
+    )
+})
+```

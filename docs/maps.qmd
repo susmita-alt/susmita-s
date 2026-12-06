@@ -1,0 +1,531 @@
+---
+title: "Assignment 9: Mapping Texas County Population"
+format:
+  html:
+    toc: false
+    code-fold: false
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+# Setup and Data Preparation
+
+```{r}
+#| label: setup
+#| include: false
+
+library(sf)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(classInt)
+library(scales)
+
+# --------------------------------------------------
+# 1. Read population data
+# --------------------------------------------------
+
+population <- read.csv(
+  "county_population_history.csv",
+  colClasses = c(GEOID = "character")
+)
+
+population <- population |>
+  mutate(
+    GEOID = as.character(GEOID),
+    County = as.character(County),
+    Year = as.integer(Year),
+    Total_Population = as.numeric(Total_Population)
+  ) |>
+  filter(
+    !is.na(GEOID),
+    !is.na(Year),
+    !is.na(Total_Population)
+  )
+
+# --------------------------------------------------
+# 2. Prepare population data for mapping
+# --------------------------------------------------
+
+population_wide <- population |>
+  select(GEOID, County, Year, Total_Population) |>
+  pivot_wider(
+    names_from = Year,
+    values_from = Total_Population,
+    names_prefix = "pop_"
+  ) |>
+  drop_na(pop_2022, pop_2024) |>
+  mutate(
+    Population_Change_Percent =
+      ((pop_2024 - pop_2022) / pop_2022) * 100
+  )
+
+# --------------------------------------------------
+# 3. Download Census county boundaries
+# --------------------------------------------------
+
+county_url <- paste0(
+  "https://www2.census.gov/geo/tiger/",
+  "TIGER2024/COUNTY/tl_2024_us_county.zip"
+)
+
+boundary_zip <- tempfile(fileext = ".zip")
+boundary_folder <- tempfile()
+
+dir.create(boundary_folder)
+
+download.file(
+  county_url,
+  destfile = boundary_zip,
+  mode = "wb",
+  quiet = TRUE
+)
+
+unzip(
+  boundary_zip,
+  exdir = boundary_folder
+)
+
+shape_file <- list.files(
+  boundary_folder,
+  pattern = "\\.shp$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+if (length(shape_file) == 0) {
+  stop("The Census county boundary shapefile was not found.")
+}
+
+# --------------------------------------------------
+# 4. Select Texas counties
+# --------------------------------------------------
+
+counties <- st_read(
+  shape_file[1],
+  quiet = TRUE
+) |>
+  filter(STATEFP == "48") |>
+  mutate(GEOID = as.character(GEOID)) |>
+  select(GEOID, geometry)
+
+# --------------------------------------------------
+# 5. Join population data with county boundaries
+# --------------------------------------------------
+
+# Check counties without matching population data
+boundary_without_data <- counties |>
+  st_drop_geometry() |>
+  anti_join(
+    population_wide,
+    by = "GEOID"
+  )
+
+# Check population records without matching boundaries
+data_without_boundary <- population_wide |>
+  anti_join(
+    counties |> st_drop_geometry(),
+    by = "GEOID"
+  )
+
+# Create the joined spatial dataset
+county_map <- counties |>
+  left_join(
+    population_wide,
+    by = "GEOID"
+  )
+
+# Transform to EPSG:5070 for the static maps
+county_map_5070 <- st_transform(
+  county_map,
+  5070
+)
+```
+
+# 1. Join and Check the Data
+
+The population dataset and Census county boundary dataset are joined using the five-digit county GEOID. An anti-join identifies records that do not have a matching county in the other dataset.
+
+## Check unmatched counties
+
+```{r}
+# Counties in the boundary data without population records
+cat(
+  "Counties without matching population data:",
+  nrow(boundary_without_data),
+  "\n"
+)
+
+boundary_without_data
+
+# Population records without matching county boundaries
+cat(
+  "Population records without matching boundaries:",
+  nrow(data_without_boundary),
+  "\n"
+)
+
+data_without_boundary
+```
+
+## Check the joined dataset
+
+```{r}
+# Number of counties in the boundary dataset
+nrow(counties)
+
+# Number of records in the joined dataset
+nrow(county_map)
+
+# Check missing population values
+sum(is.na(county_map$pop_2024))
+
+# Check the CRS
+st_crs(county_map)
+```
+
+The GEOID field provides a consistent identifier for joining the population estimates to the geographic boundaries. The anti-join results show whether any counties or population records remain unmatched. If unmatched records appear, they should be checked for differences in GEOID format, missing records, or geographic coverage before interpreting the maps.
+
+# 2. Compare Map Projections
+
+The same Texas county boundaries are displayed using three coordinate reference systems:
+
+- **EPSG:4326:** Geographic coordinates using latitude and longitude.
+- **EPSG:3857:** Web Mercator, commonly used for online maps.
+- **EPSG:5070:** NAD83 / Conus Albers, an equal-area projection suitable for comparing areas across the contiguous United States.
+
+## EPSG:4326 – Geographic Coordinates
+
+```{r}
+map_4326 <- st_transform(county_map, 4326)
+
+ggplot(map_4326) +
+  geom_sf(
+    fill = "lightblue",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  labs(
+    title = "Texas Counties: EPSG:4326",
+    subtitle = "Geographic coordinate system"
+  ) +
+  theme_void()
+```
+
+## EPSG:3857 – Web Mercator
+
+```{r}
+map_3857 <- st_transform(county_map, 3857)
+
+ggplot(map_3857) +
+  geom_sf(
+    fill = "lightblue",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  labs(
+    title = "Texas Counties: EPSG:3857",
+    subtitle = "Web Mercator projection"
+  ) +
+  theme_void()
+```
+
+## EPSG:5070 – Albers Equal Area
+
+```{r}
+map_5070 <- st_transform(county_map, 5070)
+
+ggplot(map_5070) +
+  geom_sf(
+    fill = "lightblue",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  labs(
+    title = "Texas Counties: EPSG:5070",
+    subtitle = "NAD83 / Conus Albers Equal Area"
+  ) +
+  theme_void()
+```
+
+EPSG:4326 represents the data in geographic coordinates, while EPSG:3857 changes the shape and area appearance through its projection. EPSG:5070 provides an equal-area representation, making it more appropriate for comparing county areas. I use EPSG:5070 for the thematic maps because it provides a suitable area-preserving projection for Texas county comparisons.
+
+# 3. Choropleth Map: Population Percentage Change
+
+This map displays the percentage change in county population between 2022 and 2024. Percentage change is used instead of total population because it allows counties with different population sizes to be compared.
+
+```{r}
+ggplot(county_map_5070) +
+  geom_sf(
+    aes(fill = Population_Change_Percent),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_fill_gradient(
+    low = "#FFF7BC",
+    high = "#D7301F",
+    na.value = "grey80",
+    name = "Population change (%)",
+    labels = label_number(accuracy = 0.1)
+  ) +
+  labs(
+    title = "Population Change Across Texas Counties, 2022–2024",
+    subtitle = "Percentage change in total county population",
+    caption = paste(
+      "Source: County population estimates, 2022–2024;",
+      "U.S. Census Bureau TIGER 2024 county boundaries.",
+      "Projection: EPSG:5070."
+    )
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(
+      size = 14,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(size = 10),
+    plot.caption = element_text(size = 8),
+    legend.position = "right"
+  )
+```
+
+The choropleth uses a continuous color scale to represent population percentage change. Counties with larger positive changes have darker colors, while counties with smaller or negative changes have lighter colors. Grey represents missing data.
+
+# 4. Compare Classification Methods
+
+The same population percentage-change variable is classified using three methods:
+
+1.  Equal Interval
+2.  Quantile
+3.  Jenks Natural Breaks
+
+Each method divides the data into five classes. Comparing the maps shows how the choice of classification method influences the visual pattern.
+
+## Prepare classification breaks
+
+```{r}
+# Remove missing values for classification
+population_values <- county_map_5070$Population_Change_Percent
+
+population_values <- population_values[
+  !is.na(population_values)
+]
+
+# Equal Interval breaks
+equal_breaks <- seq(
+  min(population_values),
+  max(population_values),
+  length.out = 6
+)
+
+# Quantile breaks
+quantile_breaks <- quantile(
+  population_values,
+  probs = seq(0, 1, length.out = 6),
+  na.rm = TRUE
+) |>
+  unique()
+
+# Jenks Natural Breaks
+jenks_breaks <- classIntervals(
+  population_values,
+  n = 5,
+  style = "jenks"
+)$brks |>
+  unique()
+
+# Function to create classified variables
+make_classification <- function(data, breaks) {
+
+  data |>
+    mutate(
+      Map_Class = cut(
+        Population_Change_Percent,
+        breaks = breaks,
+        include.lowest = TRUE,
+        dig.lab = 5
+      )
+    )
+}
+
+# Create the three classified datasets
+map_equal <- make_classification(
+  county_map_5070,
+  equal_breaks
+)
+
+map_quantile <- make_classification(
+  county_map_5070,
+  quantile_breaks
+)
+
+map_jenks <- make_classification(
+  county_map_5070,
+  jenks_breaks
+)
+```
+
+## Equal Interval Classification
+
+```{r}
+ggplot(map_equal) +
+  geom_sf(
+    aes(fill = Map_Class),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_fill_brewer(
+    palette = "YlOrRd",
+    direction = 1,
+    na.value = "grey80",
+    name = "Population change (%)"
+  ) +
+  labs(
+    title = "Equal Interval Classification",
+    subtitle = "Five equal-width classes",
+    caption = "Projection: EPSG:5070."
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## Quantile Classification
+
+```{r}
+ggplot(map_quantile) +
+  geom_sf(
+    aes(fill = Map_Class),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_fill_brewer(
+    palette = "YlOrRd",
+    direction = 1,
+    na.value = "grey80",
+    name = "Population change (%)"
+  ) +
+  labs(
+    title = "Quantile Classification",
+    subtitle = "Approximately equal numbers of counties in each class",
+    caption = "Projection: EPSG:5070."
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## Jenks Natural Breaks Classification
+
+```{r}
+ggplot(map_jenks) +
+  geom_sf(
+    aes(fill = Map_Class),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  scale_fill_brewer(
+    palette = "YlOrRd",
+    direction = 1,
+    na.value = "grey80",
+    name = "Population change (%)"
+  ) +
+  labs(
+    title = "Jenks Natural Breaks Classification",
+    subtitle = "Classes based on natural groupings in the data",
+    caption = "Projection: EPSG:5070."
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## Compare the classification ranges
+
+```{r}
+classification_ranges <- data.frame(
+  Method = c(
+    "Equal Interval",
+    "Quantile",
+    "Jenks Natural Breaks"
+  ),
+  Number_of_Classes = c(
+    length(equal_breaks) - 1,
+    length(quantile_breaks) - 1,
+    length(jenks_breaks) - 1
+  )
+)
+
+classification_ranges
+```
+
+Equal Interval creates classes with the same numerical width, which can result in some classes containing many counties and others containing very few. Quantile attempts to distribute counties more evenly across classes, although tied values can affect the number of distinct breaks. Jenks Natural Breaks identifies groupings in the data by reducing variation within classes. The three methods can therefore produce different visual patterns from the same population-change variable.
+
+# 5. Proportional Symbol Map: Total Population in 2024
+
+The final map uses proportional symbols to represent total county population in 2024. Circle area represents population size, while the grey county polygons provide geographic context.
+
+The point locations are created using `st_point_on_surface()` so that each symbol is placed within its county.
+
+```{r}
+# Create one point inside each county
+county_points <- county_map_5070 |>
+  filter(!is.na(pop_2024)) |>
+  st_point_on_surface()
+
+# Proportional symbol map
+ggplot() +
+
+  # County polygons as the background
+  geom_sf(
+    data = county_map_5070,
+    fill = "grey90",
+    color = "white",
+    linewidth = 0.2
+  ) +
+
+  # Population symbols
+  geom_sf(
+    data = county_points,
+    aes(size = pop_2024),
+    color = "#2166AC",
+    alpha = 0.65
+  ) +
+
+  scale_size_area(
+    max_size = 12,
+    labels = label_comma(),
+    name = "Population (2024)"
+  ) +
+
+  labs(
+    title = "Texas County Population, 2024",
+    subtitle = "Proportional symbols represent total county population",
+    caption = paste(
+      "Source: County population estimates, 2024;",
+      "U.S. Census Bureau TIGER 2024 county boundaries.",
+      "Projection: EPSG:5070."
+    )
+  ) +
+
+  theme_void() +
+
+  theme(
+    plot.title = element_text(
+      size = 14,
+      face = "bold"
+    ),
+    plot.subtitle = element_text(size = 10),
+    plot.caption = element_text(size = 8),
+    legend.position = "right"
+  )
+```
+
+Population is a count, so it is represented by circle area at a point inside each county rather than by fill color. This makes differences in total population visible without making large, sparsely populated counties appear more important simply because of their geographic area.
